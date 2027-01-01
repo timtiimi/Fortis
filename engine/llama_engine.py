@@ -19,6 +19,9 @@ import time
 from typing import List, Dict, Optional
 
 from core.config import settings
+from engine.windows_cuda import configure_cuda_path
+
+configure_cuda_path()
 
 logger = logging.getLogger(__name__)
 

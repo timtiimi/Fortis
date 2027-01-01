@@ -1,5 +1,6 @@
 # Fortis Desktop setup script (Windows)
 # Usage:  right-click -> Run with PowerShell, or:  powershell -ExecutionPolicy Bypass -File setup.ps1
+param([switch]$EngineOnly, [switch]$NoLaunch)
 $ErrorActionPreference = "Stop"
 
 function Invoke-Native {
@@ -53,53 +54,50 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "  [ok] Dependencies present"
 }
 
-# 4. llama-cpp-python: prebuilt CUDA wheel if GPU, else prebuilt CPU wheel
-#    (never builds from source - that needs MSVC/CMake which we can't assume)
+# 4. Verify existing installations too: a CPU wheel can import successfully.
 $marker = Join-Path $PSScriptRoot ".llama-cuda-ok"
-$haveLlama = Invoke-Native { & $venvPy -c "import llama_cpp" 2>$null }
-if ($LASTEXITCODE -ne 0) {
-    $hasNvidia = $false
-    try {
-        $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-        if ($smi) { & nvidia-smi -L | Out-Null; if ($LASTEXITCODE -eq 0) { $hasNvidia = $true } }
-    } catch {}
+function Test-LlamaImport {
+    Invoke-Native { & $venvPy -c "from engine.windows_cuda import configure_cuda_path; configure_cuda_path(); import llama_cpp" 2>$null } | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
 
-    Write-Host "  [..] Installing the local AI engine (llama.cpp, ~200 MB)..."
-    $ok = $false
+function Test-LlamaGpu {
+    Invoke-Native { & $venvPy -m engine.windows_cuda 2>$null } | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
 
-    function Test-LlamaImport {
-        Invoke-Native { & $venvPy -c "import llama_cpp" 2>$null } | Out-Null
-        return ($LASTEXITCODE -eq 0)
-    }
-
-    if (Test-Path "$venvPy") {
-        Invoke-Native { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null } | Out-Null
-        $global:LASTEXITCODE = 0
-    }
-
-    if ($hasNvidia) {
-        Write-Host "       NVIDIA GPU detected - trying the CUDA wheel first..."
-        & $venvPy -m pip install --disable-pip-version-check --quiet --only-binary :all: llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124
-        if ((Test-LlamaImport)) { $ok = $true }
-        if ($ok) {
-            New-Item -ItemType File -Path $marker -Force | Out-Null
-            Write-Host "  [ok] Engine installed (GPU-accelerated)"
-        } else {
-            Write-Host "       CUDA wheel failed to install or import - cleaning up and trying the CPU wheel..."
-            Invoke-Native { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null } | Out-Null
-            $global:LASTEXITCODE = 0
+$gpuReady = $false
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+    $devices = Invoke-Native { & nvidia-smi -L 2>$null }
+    if ($LASTEXITCODE -eq 0 -and $devices -match 'GPU \d+:') {
+        $gpuReady = Test-LlamaGpu
+        if (-not $gpuReady) {
+            Write-Host "  [..] Installing CUDA 13 libraries and llama.cpp..."
+            # Resolve dependencies from PyPI, but only accept the engine from the CUDA index.
+            Invoke-Native { & $venvPy -m pip install --disable-pip-version-check --only-binary :all: numpy diskcache jinja2 typing-extensions "nvidia-cublas>=13,<14" "nvidia-cuda-runtime>=13,<14" }
+            if ($LASTEXITCODE -eq 0) {
+                Invoke-Native { & $venvPy -m pip install --disable-pip-version-check --only-binary :all: --no-deps --force-reinstall --index-url https://abetlen.github.io/llama-cpp-python/whl/cu130 llama-cpp-python==0.3.37 }
+                if ($LASTEXITCODE -eq 0) { $gpuReady = Test-LlamaGpu }
+            }
+            if (-not $gpuReady) { Write-Warning "CUDA not verified. Falling back to CPU." }
         }
     }
-    if (-not $ok) {
-        Write-Host "       Trying the prebuilt CPU wheel (llama.cpp CPU index)..."
-        & $venvPy -m pip install --disable-pip-version-check --quiet --only-binary :all: llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-        if ((Test-LlamaImport)) { $ok = $true }
-        if ($ok) {
-            Write-Host "  [ok] Engine installed (CPU)"
-        } else {
-            Write-Host "       CPU wheel unavailable - cleaning up and trying PyPI (may build from source)..."
-            Invoke-Native { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null } | Out-Null
-            $global:LASTEXITCODE = 0
+}
+
+if ($gpuReady) {
+    New-Item -ItemType File -Path $marker -Force | Out-Null
+    Write-Host "  [ok] GPU offload supported"
+} else {
+    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
+    $ok = Test-LlamaImport
+    if ($ok) {
+        Write-Host "  [ok] Using existing engine in CPU mode"
+    } else {
+        Write-Host "       Trying the prebuilt CPU wheel..."
+        Invoke-Native { & $venvPy -m pip install --disable-pip-version-check --only-binary :all: --force-reinstall --no-deps llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu }
+        if ($LASTEXITCODE -eq 0) {
+            Invoke-Native { & $venvPy -m pip install --disable-pip-version-check llama-cpp-python }
+            $ok = Test-LlamaImport
         }
     }
     if (-not $ok) {
@@ -129,11 +127,8 @@ if ($LASTEXITCODE -ne 0) {
             exit 1
         }
     }
-} else {
-    Write-Host "  [ok] AI engine present"
-    if (-not (Test-Path $marker)) { New-Item -ItemType File -Path $marker -Force | Out-Null }
 }
-
+if ($EngineOnly) { return }
 # 5. offline self-test (fast, no model download)
 Write-Host "  [..] Running offline sanity tests..."
 $env:EMBEDDING_BACKEND = "hash-stub"
@@ -145,6 +140,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 Remove-Item Env:EMBEDDING_BACKEND -ErrorAction SilentlyContinue
 Write-Host "  [ok] Self-tests passed"
+if ($NoLaunch) { return }
 
 Write-Host ""
 Write-Host "  Setup complete. Starting Fortis..." -ForegroundColor Green

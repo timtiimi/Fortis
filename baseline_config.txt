@@ -1,0 +1,12 @@
+[Authentication]
+username=admin
+password=admin123
+
+[SSH]
+PermitRootLogin=yes
+
+[Encryption]
+TLSVersion=1.0
+
+[Firewall]
+enabled=false
